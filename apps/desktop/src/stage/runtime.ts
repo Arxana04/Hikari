@@ -387,27 +387,42 @@ export class StageRuntime {
       }));
 
       let draining = false;
-      const confirmationPoll = window.setInterval(async () => {
-        if (draining) return;
+      let drainAgain = false;
+      const drainConfirmations = async () => {
+        if (draining) {
+          // Remember wake-ups received during an in-flight retrieval so they are
+          // not left waiting for the five-second recovery interval.
+          drainAgain = true;
+          return;
+        }
         draining = true;
         try {
-          const confirmations = await invoke<Array<{
-            callId: string;
-            approved: boolean;
-            via?: "click" | "voice";
-          }>>("take_tool_confirmations");
+          do {
+            drainAgain = false;
+            const confirmations = await invoke<Array<{
+              callId: string;
+              approved: boolean;
+              via?: "click" | "voice";
+            }>>("take_tool_confirmations");
 
-          for (const confirmation of confirmations) {
-            this.core.send("tool.confirm", confirmation);
-          }
+            for (const confirmation of confirmations) {
+              this.core.send("tool.confirm", confirmation);
+            }
+          } while (drainAgain);
         } catch (error) {
           console.error("Could not retrieve Confirm decisions:", error);
         } finally {
           draining = false;
+          if (drainAgain) void drainConfirmations();
         }
-      }, 100);
+      };
 
-      this.subs.add(() => window.clearInterval(confirmationPoll));
+      // A Rust-side ping wakes Stage immediately after a decision is queued.
+      this.subs.add(listen("confirm://decisions-waiting", () => void drainConfirmations()));
+      // Recover from a missed event without keeping a 10 Hz idle poll running.
+      const confirmationFallback = window.setInterval(() => void drainConfirmations(), 5000);
+      this.subs.add(() => window.clearInterval(confirmationFallback));
+      void drainConfirmations();
       this.subs.add(listen("core://hello", () => void emit("core://status", this.coreStatus)));
       this.subs.add(listen("hotkey://panic", () => {
         this.bargeIn("ui");
