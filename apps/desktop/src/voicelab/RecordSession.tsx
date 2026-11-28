@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { IconCheck } from "../studio/icons";
 import { finishTake, usePlayer, useRecorder } from "./audio";
 import { LevelMeter, PlayButton, RecordButton, seconds } from "./controls";
@@ -8,6 +8,63 @@ import { problemText } from "./wav";
 import type { SendOp } from "./VoiceLab";
 
 const langTag: Record<string, string> = { en: "English", hi: "हिंदी", hinglish: "Hinglish" };
+
+const VOICE_LAB_MIC_DEVICE = "hikari.voiceLab.micDevice";
+
+function readMicDevice(): string {
+  try {
+    return localStorage.getItem(VOICE_LAB_MIC_DEVICE) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function useInputDevices(
+  enabled: boolean,
+  selectedDeviceId: string,
+  onMissingDevice: () => void,
+): { devices: { id: string; name: string }[]; loaded: boolean } {
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    if (!enabled) return;
+    const media = navigator.mediaDevices;
+    if (!media?.enumerateDevices) return;
+    let live = true;
+    const refresh = () => {
+      void media.enumerateDevices().then((all) => {
+        if (!live) return;
+        const inputs = all.filter((device) => device.kind === "audioinput" && device.deviceId && device.deviceId !== "default");
+        setDevices(inputs);
+        setLoaded(true);
+        if (selectedDeviceId && !inputs.some((device) => device.deviceId === selectedDeviceId)) {
+          // Run from the async enumeration result, not synchronously in the effect.
+          onMissingDevice();
+        }
+      }).catch(() => {
+        if (live) setLoaded(true);
+      });
+    };
+    // Enumerate after the recorder has opened and the browser has granted mic access,
+    // when device labels and the real input list are available.
+    refresh();
+    media.addEventListener?.("devicechange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      live = false;
+      media.removeEventListener?.("devicechange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [enabled, selectedDeviceId, onMissingDevice]);
+  return {
+    devices: [{ id: "", name: "System default" }, ...devices.map((device, index) => ({
+      id: device.deviceId,
+      name: device.label || "Microphone " + (index + 1),
+    }))],
+    loaded,
+  };
+}
+
 
 /**
  * The recording session: one script line at a time, record → check → send (`clip.saved`, base64 WAV). Takes the UI
@@ -22,7 +79,17 @@ export function RecordSession({ voice, lines, takes, sendOp, setTake, onTrain }:
   setTake: (lineId: string, take: Take) => void;
   onTrain?: () => void;
 }) {
-  const rec = useRecorder(true);
+  const [deviceId, setDeviceId] = useState(readMicDevice);
+  const resetMicDevice = useCallback(() => {
+    setDeviceId("");
+    try {
+      localStorage.setItem(VOICE_LAB_MIC_DEVICE, "");
+    } catch {
+      /* Keep the system-default selection for this session. */
+    }
+  }, []);
+  const rec = useRecorder(true, deviceId, resetMicDevice);
+  const { devices } = useInputDevices(rec.state === "ready", deviceId, resetMicDevice);
   const player = usePlayer();
   const [picked, setPicked] = useState<number | null>(null);
   const list = lines ?? [];
@@ -113,6 +180,25 @@ export function RecordSession({ voice, lines, takes, sendOp, setTake, onTrain }:
       </div>
       <div className="vl-controls-sub">
         <LevelMeter rms={rec.level.rms} peak={rec.level.peak} live={rec.state === "ready" || recording} />
+        <label className="vl-mic-picker">
+          <span>Microphone</span>
+          <select
+            aria-label="Voice Lab microphone"
+            value={deviceId}
+            disabled={recording}
+            onChange={(event) => {
+              const next = event.currentTarget.value;
+              setDeviceId(next);
+              try {
+                localStorage.setItem(VOICE_LAB_MIC_DEVICE, next);
+              } catch {
+                /* Keep the selection for this session when storage is unavailable. */
+              }
+            }}
+          >
+            {devices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}
+          </select>
+        </label>
         {take?.url && !recording && (
           <PlayButton label={`Take ${take.take}${take.durationMs ? ` · ${seconds(take.durationMs)}` : ""}`} playing={player.playing === line.id}
             onPlay={() => player.play(line.id, { url: take.url })} onStop={player.stop} />
