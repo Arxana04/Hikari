@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Quaternion, Vector3 } from "three";
-import { LIMITS, REST, clampPose, emotionToVrm, poseToBones, toVrm0Frame, upperArmQuat, elbowQuat, visemeWeights } from "./pose";
+import { LIMITS, REST, addPoses, clampPose, emotionToVrm, elbowQuat, flexQuat, poseToBones, toVrm0Frame, upperArmQuat, visemeWeights } from "./pose";
 
 const sum = (v: object) => (Object.values(v) as number[]).reduce((a, b) => a + b, 0);
 
@@ -49,6 +49,11 @@ describe("emotions → VRM expressions", () => {
     // A name the model doesn't have falls back to the presets.
     expect(emotionToVrm("joy", 1, (n) => n === "happy", "Missing")).toEqual({ happy: 1 });
   });
+
+  it("clamps intensity to [0, 1] and scales blended presets", () => {
+    expect(emotionToVrm("fun", 2, all)).toEqual({ happy: 0.8, relaxed: 0.2 });
+    expect(emotionToVrm("fun", -0.5, all)).toEqual({ happy: 0, relaxed: 0 });
+  });
 });
 
 describe("pose → normalized bones", () => {
@@ -90,5 +95,15 @@ describe("pose → normalized bones", () => {
     const vrm0 = new Vector3(-1, 0, 0).applyQuaternion(q0).applyQuaternion(halfTurn);
     const vrm1 = new Vector3(1, 0, 0).applyQuaternion(q);
     expect(vrm0.distanceTo(vrm1)).toBeLessThan(1e-6);
+  });
+
+  it("sums pose channels and straightens the index finger when index extension is 1", () => {
+    const combined = addPoses({ armDownL: 60, curlL: 15 }, { armDownL: 10, indexL: 1, headY: -8 });
+    expect(combined).toEqual({ armDownL: 70, curlL: 15, indexL: 1, headY: -8 });
+
+    const bones = poseToBones(combined);
+    expect(bones.get("leftIndexDistal")!.angleTo(new Quaternion())).toBeLessThan(1e-6);
+    expect(bones.get("leftMiddleProximal")!.angleTo(flexQuat("L", 15 * 0.8))).toBeLessThan(1e-6);
+    expect(bones.get("leftLittleDistal")!.angleTo(flexQuat("L", 15 * 1.25))).toBeLessThan(1e-6);
   });
 });
