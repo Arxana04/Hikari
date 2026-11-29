@@ -56,6 +56,45 @@ describe("LipSyncEngine", () => {
     expect(at(e, 10100).open).toBeGreaterThan(0.5);
   });
 
+  it("reuses the returned viseme buffer between frames", () => {
+    const e = new LipSyncEngine();
+    const first = e.sample(0, 1 / 60);
+
+    e.addChunk(0, [{ p: "a", start: 0, end: 1000 }]);
+    const next = e.sample(0.1, 1 / 60);
+
+    // Avatar renderers retain the viseme reference, so sample() updates this
+    // same engine-owned buffer rather than allocating a new object each frame.
+    expect(next).toBe(first);
+    expect(first.aa).toBeGreaterThan(0);
+  });
+
+  it("zeros the reused target when blend weight falls below the threshold", () => {
+    const e = new LipSyncEngine();
+    e.addChunk(1, [{ p: "ɽ", start: 0, end: 100 }]);
+
+    const before = e.sample(1.05, 1 / 60);
+    expect(before.aa).toBeGreaterThan(0);
+    // sample() returns a live, engine-owned buffer. Snapshot every channel
+    // before the next sample mutates the same object.
+    const beforeValues = {
+      aa: before.aa,
+      ih: before.ih,
+      ou: before.ou,
+      ee: before.ee,
+      oh: before.oh,
+    };
+
+    // Sample 500 ms before the segment starts. This is outside blend()'s
+    // 250 ms influence window, so wsum is exactly zero and the early return runs.
+    const dt = 1 / 60;
+    const after = e.sample(0.5, dt);
+    const decay = Math.exp(-dt / e.release);
+    for (const key of ["aa", "ih", "ou", "ee", "oh"] as const) {
+      expect(after[key]).toBeCloseTo(beforeValues[key] * decay, 8);
+    }
+  });
+
   it("clear() (barge-in) closes the mouth", () => {
     const e = new LipSyncEngine();
     e.addChunk(0, [{ p: "a", start: 0, end: 1000 }]);
