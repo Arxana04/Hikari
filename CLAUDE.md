@@ -8,7 +8,7 @@ Native macOS anime AI companion. Two-person build: **A = Body & Desktop** (`apps
 pnpm install                       # repo root (pnpm workspace)
 pnpm -F desktop fetch:assets       # Live2D sample models; add --sdk <CubismSdkForWeb zip> for Cubism Core
 cd core && uv sync --extra speech  # Python core (uv installs Python 3.12); then:
-uv run python ../scripts/fetch_models.py   # Whisper + Kokoro weights, `ollama pull qwen3.5:4b` (needs Ollama)
+uv run python ../scripts/fetch_models.py   # Hima-ASR + Whisper + Kokoro weights, `ollama pull qwen3.5:4b` (needs Ollama)
 ```
 
 Rust via rustup (`source ~/.cargo/env`). Python via [uv](https://docs.astral.sh/uv/). Cubism Core must come from the official SDK zip the user downloads (licence acceptance) — never commit it or any model weights (Whisper/Kokoro/Ollama weights live in the HF cache and Ollama's store).
@@ -30,6 +30,7 @@ Rust via rustup (`source ~/.cargo/env`). Python via [uv](https://docs.astral.sh/
 | Core tests / lint / generated models (B) | `cd core && uv run pytest` · `uv run ruff check .` · `uv run python ../scripts/gen_protocol.py [--check]` (Pydantic from the schema) |
 | Fake core for the app (dev stand-in, no models) | `pnpm -F desktop fake-core` (echoes your voice; `console --say` makes Hikari speak via macOS `say`) |
 | Talk to the core without the app (B) | `pnpm -F desktop console [--say "…" \| --wav f.wav]` — see `apps/desktop/dev/protocol-console/README.md` |
+| Turn latency per stage, on this Mac (B) | `cd core && uv run python ../scripts/bench_pipeline.py [--runs 3] [core flags…]` ("audible" = in-core time + `--output-latency-ms`, default 160 ms Bluetooth; target ≤ 1.2 s) |
 
 ## Conventions
 

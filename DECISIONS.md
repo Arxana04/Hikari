@@ -2,6 +2,105 @@
 
 Newest first. "A" = Person A (Body & Desktop), "B" = Person B (Brain & Voice).
 
+## 2026-12-03 — Honest latency benchmark, history trimmed to the context (B)
+
+- **The benchmark no longer replays identical prompts** (Codex review of #67). Its unmeasured warm-up pass used to
+  send the exact prompts the timed runs then reused, so the timed runs hit Ollama's prompt cache in a way a real
+  conversation never does. Every call now adds one new exchange to a rolling history capped at 12 exchanges, as
+  `Hub.start_turn` keeps it. So in a full conversation the oldest exchange falls out (Codex's second review of #67:
+  only appending had kept all 12 exchanges as a fixed prefix).
+- **Honest results with a full window** (M2 16 GB, median of 3 runs, persona plus 12 rolling exchanges, ~1,400
+  tokens):
+  - **3.3–4.0 s until the user hears her (Bluetooth). No case meets 1.2 s.**
+  - Once the window slides, everything after the system prompt changes every turn. Ollama processes the whole history
+    again: ~2.0–2.5 s, and 5.5–5.9 s on a full cache miss.
+  - With a growing (not yet full) window, the old history stays a cacheable prefix, and that step took 0.28–0.48 s
+    (1.5–2.3 s heard), still with ~5.8 s misses in about a third of calls.
+  - The figures in the entry below (0.98–1.36 s heard) are optimistic: they came from replayed prompts.
+  - **Design lead:** a history that only grows between summary checkpoints, instead of sliding every turn, would keep
+    a stable prefix for the cache. This is for the Ollama prompt-cache investigation.
+- **The context is configurable, and history is trimmed to fit** (Codex review of #67).
+  - `--llm-num-ctx` / `HIKARI_LLM_NUM_CTX` sets the context, default 8192.
+  - Before each request, the turn drops the oldest history until the estimated prompt fits `num_ctx − max_tokens`.
+    The system prompt and the current message are always kept.
+  - It drops two messages only for a verified user→assistant pair. A user message whose turn failed or was
+    interrupted has no stored reply, so it goes alone, and no kept reply loses its question (Codex review).
+  - The token estimate needs no tokenizer and runs high (~3.5 Latin characters per token, ~1.2 characters per token
+    for Devanagari and other scripts).
+  - Without this, Ollama would truncate an oversized prompt itself, keeping its start and end, without any error.
+
+## 2026-12-02 — M1 latency: ~1.0–1.4 s in core (optimistic, see 2026-12-03), Hima-ASR is the default STT (B)
+
+- **Benchmark:** `scripts/bench_pipeline.py` runs the real turn pipeline in-process with the same engines and flags as
+  `hikari-core`. It times each stage: STT, LLM first token, first sentence, first chunk, and **in core**, which is
+  the first chunk plus its leading silence. It also reports **audible**: in core plus the app's output latency
+  (`--output-latency-ms`).
+  - The default output latency is 160 ms, measured with Bluetooth on an M2 (PLAN, avsync). Codex's review pointed
+    out that comparing the in-core time alone with the 1.2 s target gave a misleading pass.
+  - Voice clips come from macOS `say`, so it works on any Mac.
+- **Results:** M2 16 GB, median of 3 runs.
+  - Prompts are production-sized: persona hiyori plus 12 earlier exchanges. Codex's review pointed out that an
+    empty prompt understated the LLM's time; the benchmark now uses `--character` and `--history`.
+  - voice push-to-talk turns: **4.5–6.5 s → 0.99–1.20 s in core**;
+  - text turns: **3.5–4.5 s → 0.82–1.10 s in core**.
+  - Ollama's prompt cache keeps the long prefix cheap: the first token arrives 0.1–0.35 s after the end of input.
+  - Other runs the same day measured 1.0–1.4 s in core. The Mac was also running other apps, so runs vary by a few
+    hundred ms.
+  - **With the 160 ms Bluetooth output latency, it's 0.98–1.36 s until the user hears her. Two of five cases meet
+    1.2 s, so the target is not met end to end yet.** Always-listening will also add the VAD and turn-detection
+    wait.
+- **STT handles long utterances:** utterances over 30 s are split at the quietest point near each 30 s boundary
+  (`audio.split_windows`), transcribed piece by piece, and joined. The core keeps up to 60 s of push-to-talk audio.
+  The first version of the one-pass Whisper path, and of Hima, kept only the last 30 s (Codex review).
+- **Hima-ASR is the default STT (`--stt hima`), approved by the user on 2026-12-02.**
+  - Speed: 0.15–0.19 s per utterance, against 1.4 s for Whisper.
+  - Hindi is exact on the test clip. Hinglish is better than Whisper: English words stay in Latin letters
+    ("मुझे reminder चाहिए"), where Whisper wrote "मुझी रिमाइंदर".
+  - English is good, except it misreads the name ("Hikari" → "harikari"). Output is lowercase with no punctuation.
+  - The engine encodes once and lets the model write its own language tag. When that tag is Hindi, it re-runs only
+    the decoder in Hindi "mixed" style.
+  - **Model code is vendored, not downloaded at runtime.** The model repo's `hima_mlx.py` (revision `d29cb7b`,
+    Apache-2.0) was read line by line. A trimmed copy lives in `core/hikari_core/engines/vendor/`, with its LICENSE
+    and NOTICE. It drops `convert()` (torch) and the decision head, which `exec`s another file from the model folder.
+  - Weights are pinned to that revision, and the core downloads only the 8 files the loader reads.
+  - New dependency: `mlx-lm`, for its Gemma 3 decoder.
+  - The text decoder is a Gemma Model Derivative, so the **Gemma Terms of Use and Prohibited Use Policy must be
+    passed on to users** in the app's About/EULA before release (docs/LICENSES.md, M8).
+  - 4-bit and 8-bit gave the same text at the same speed, so 4-bit (379 MB) is the default.
+  - `--stt whisper` keeps Whisper for languages Hima doesn't cover. Whisper is also the fallback when `mlx-lm` is
+    missing.
+- **The opener rule follows the reply's language.** With English-only examples, Hindi replies started in English
+  ("oh, good morning!"). The rule now gives examples in English, Hindi and Hinglish.
+- **What changed earlier on this branch, and what each change saved:**
+  1. **Whisper: one encoder pass instead of two (−1.3 s).** `mlx_whisper.transcribe()` encodes the 30 s window
+     once to detect the language and again to decode. The core now calls `decoding.decode` once, with language
+     detection inside that pass. The text is identical on the test clips: 2.7 s → 1.4 s.
+  2. **Kokoro's leading silence is trimmed (−0.3 s audible).** Each chunk starts with ~0.3 s of silence and ends with
+     more. `trim_silence` keeps 30 ms in front and 120 ms behind, and shifts the phoneme timings to match. This also
+     tightens the gaps between sentences.
+  3. **The first chunk is shorter (−0.1–0.3 s).** The first chunk of a reply may end at a comma after 10 characters,
+     or at a word break after 48. The prompt asks for a short opening reaction ("Oh, nice!").
+  4. **Ollama's prompt cache is primed (first turn).** At warmup and on every `character.select`, the core processes
+     the system prompt once, with a single output token. The first reply after start-up or a character switch no
+     longer pays ~1–3 s for the prompt.
+  5. **Ollama context set to `num_ctx` 8192.** Ollama's default for `qwen3.5:4b` is 64k, which costs memory for
+     nothing.
+- **Tried and rejected:**
+  - **Short-context Whisper:** encoding only the real audio length, like whisper.cpp's `audio_ctx`, took ~0.25 s
+    instead of 1.4 s. Large-v3-turbo then loops on repeats and misreads names ("Hickory").
+  - **fp16 Whisper:** only ~0.1 s faster, for 1.6 GB.
+  - **Kokoro on MPS:** much slower, because it competes with Ollama for the GPU.
+  - **`qwen3.5:4b-q4_K_M`:** the research's tag. Ollama runs it with llama.cpp, which reprocessed the prompt on every
+    turn (1.7–2.2 s) at about the same 18 tok/s. The default `qwen3.5:4b` (nvfp4, MLX runner) stays.
+  - **Fewer CPU threads for Kokoro:** no measurable change.
+- **What's left:**
+  - **The local LLM, ~18 tok/s on an M2,** is now the largest stage. The first sentence takes ~0.3 s after the first
+    token. A cloud provider (`--llm-provider groq`, already supported) wasn't measured because it needs the user's
+    API key.
+  - **Romanised Hinglish replies** go through Kokoro's English front end, so the Hindi words sound anglicised. This
+    is a quality issue, not latency.
+  - **VAD and smart-turn** for always-listening mode.
+
 ## 2026-12-01 — Core M0 (B): first real turn, model picks, no schema change
 
 - **Stack as planned:** Python 3.12 + uv + FastAPI/uvicorn in `core/`. Pydantic models are generated from

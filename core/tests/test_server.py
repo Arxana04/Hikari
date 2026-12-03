@@ -233,6 +233,66 @@ def test_character_switch_cancels_running_turn():
     assert "You are Mao" in llm.calls[-1][0]["content"]
 
 
+def test_first_turn_after_character_switch_waits_for_priming():
+    """text.in right after character.select: the turn's LLM request starts only after priming finished."""
+    import asyncio
+
+    order: list[str] = []
+
+    class SlowPrimeLLM(RecordingLLM):
+        async def prime(self, system: str) -> None:
+            order.append("prime start")
+            await asyncio.sleep(0.3)
+            order.append("prime done")
+
+        async def stream(self, messages):
+            order.append("turn request")
+            async for d in super().stream(messages):
+                yield d
+
+    client, _ = make_client(llm=SlowPrimeLLM())
+    with client, client.websocket_connect("/ws") as ws:
+        hello(ws)
+        ws.send_json(env("character.select", {"id": "mao", "displayName": "Mao", "persona": "# Mao"}))
+        ws.send_json(env("text.in", {"text": "echo: hi"}))
+        until_done(ws)
+    assert order == ["prime start", "prime done", "turn request"]
+
+
+def test_a_failing_prime_never_blocks_or_breaks_the_turn():
+    class BrokenPrimeLLM(RecordingLLM):
+        async def prime(self, system: str) -> None:
+            raise RuntimeError("ollama down")
+
+    client, llm = make_client(llm=BrokenPrimeLLM())
+    with client, client.websocket_connect("/ws") as ws:
+        hello(ws)
+        ws.send_json(env("character.select", {"id": "mao", "displayName": "Mao", "persona": "# Mao"}))
+        ws.send_json(env("text.in", {"text": "echo: still works"}))
+        frames = until_done(ws)
+    assert frames[-2]["payload"] == {"reason": "complete"} and len(llm.calls) == 1
+
+
+def test_character_select_primes_the_llm_prompt_cache():
+    class PrimingLLM(RecordingLLM):
+        def __init__(self):
+            super().__init__()
+            self.primed: list[str] = []
+
+        async def prime(self, system: str) -> None:
+            self.primed.append(system)
+
+    llm = PrimingLLM()
+    client, _ = make_client(llm=llm)
+    with client, client.websocket_connect("/ws") as ws:
+        hello(ws)
+        ws.send_json(env("character.select", {"id": "mao", "displayName": "Mao", "persona": "# Mao\nA cat girl."}))
+        ws.send_json(env("text.in", {"text": "echo: hi"}))
+        until_done(ws)
+    assert llm.primed and "You are Mao" in llm.primed[-1]
+    assert llm.primed[-1] == llm.calls[-1][0]["content"]  # exactly the prompt the turn then used
+
+
 def test_zero_intensity_cue_is_kept(assert_valid):
     client, _ = make_client(llm=RecordingLLM(reply="[joy:0] Hello there."))
     with client.websocket_connect("/ws") as ws:
@@ -315,7 +375,121 @@ def test_bad_messages_and_unimplemented_ops(assert_valid):
     assert_valid([e1, e2, e3, e4])
 
 
-@pytest.mark.parametrize("persona", ["", "# Reze\n\n## Identity\nAn adult café worker."])
+def test_fit_history_drops_oldest_pairs_and_keeps_system_and_message():
+    from hikari_core.prompt import estimate_tokens, fit_history
+
+    history = []
+    for i in range(12):
+        history += [{"role": "user", "content": f"question {i} " + "word " * 200},
+                    {"role": "assistant", "content": f"answer {i} " + "word " * 200}]
+    system, user = "system " * 100, "the new message"
+    kept = fit_history(system, history, user, budget=2000)
+    assert kept and len(kept) % 2 == 0 and kept[0]["role"] == "user"
+    assert kept == history[-len(kept):]  # the newest context is what stays
+    assert kept[-1]["content"].startswith("answer 11")
+    assert fit_history(system, history, user, budget=10**6) == history
+    assert fit_history(system, history, "x " * 50_000, budget=2000) == []  # a huge message: no history at all
+    assert estimate_tokens("नमस्ते") >= 5  # Devanagari is counted generously
+
+
+@pytest.mark.parametrize("budget", range(200, 1200, 40))
+def test_fit_history_never_splits_a_pair_after_an_unanswered_message(budget):
+    """`[user_failed, user, assistant, …]`: whatever gets trimmed, every kept assistant reply keeps its question."""
+    from hikari_core.prompt import fit_history
+
+    words = "word " * 60
+    history = [{"role": "user", "content": "failed turn " + words},  # no reply was stored
+               {"role": "user", "content": "q1 " + words}, {"role": "assistant", "content": "a1 " + words},
+               {"role": "user", "content": "q2 " + words}, {"role": "assistant", "content": "a2 " + words},
+               {"role": "user", "content": "interrupted " + words},  # cut off before a reply
+               {"role": "user", "content": "q3 " + words}, {"role": "assistant", "content": "a3 " + words}]
+    kept = fit_history("system", history, "now", budget)
+    assert kept == history[len(history) - len(kept):]  # a suffix: only the oldest messages go
+    for i, m in enumerate(kept):
+        if m["role"] == "assistant":
+            assert i > 0 and kept[i - 1]["role"] == "user" and kept[i - 1]["content"][1:2] == m["content"][1:2]
+
+
+def test_long_conversation_is_trimmed_before_it_reaches_the_llm():
+    from hikari_core.config import Config
+    from hikari_core.engines import Engines
+    from hikari_core.server import create_app
+
+    llm = RecordingLLM()
+    app = create_app(Config(engines="mock", llm_num_ctx=1500, llm_max_tokens=300),
+                     engines=Engines(stt=MockSTT(), llm=llm, tts=MockTTS()), warmup=False)
+    with TestClient(app).websocket_connect("/ws") as ws:
+        hello(ws)
+        for i in range(8):
+            ws.send_json(env("text.in", {"text": f"echo: reply {i}. " + "more words here " * 40}))
+            until_done(ws)
+    last = llm.calls[-1]
+    assert last[0]["role"] == "system" and last[-1]["content"].startswith("echo: reply 7")
+    assert len(last) < 2 + 2 * 7  # some of the 7 earlier exchanges were dropped to fit 1,200 prompt tokens
+
+
+def test_stt_language_drives_the_reply_hint():
+    """A Hima-style transcript tagged hinglish (Devanagari + English words) gets the Devanagari-Hinglish hint, even
+    though Devanagari outnumbers Latin letters (a script count alone would say Hindi)."""
+    from hikari_core.engines import Transcript
+
+    class HinglishSTT(MockSTT):
+        def transcribe(self, samples, rate):
+            return Transcript(text="यार कल मेरी meeting है मुझे reminder चाहिए", language="hinglish")
+
+    client, llm = make_client(stt=HinglishSTT())
+    rate = 16000
+    with client.websocket_connect("/ws") as ws:
+        hello(ws)
+        ws.send_json(env("audio.in.chunk", {"seq": 0, "sampleRate": rate, "encoding": "pcm_s16le",
+                                            "data": encode_pcm16(np.full(rate, 0.1, np.float32)), "pushToTalk": True}))
+        ws.send_json(env("turn.end", {"reason": "push_to_talk"}))
+        until_done(ws)
+        ws.send_json(env("text.in", {"text": "Aaj ka plan kya hai yaar?"}))  # typed, romanised
+        until_done(ws)
+    spoken, typed = llm.calls[0][-1]["content"], llm.calls[1][-1]["content"]
+    assert "Devanagari script, with English words in Latin letters" in spoken
+    assert "romanised Hindi" in typed
+
+
+def test_legacy_whisper_model_override_keeps_whisper(monkeypatch):
+    """Before Hima-ASR, HIKARI_STT_MODEL always named a Whisper repo; it must not be handed to Hima-ASR."""
+    from hikari_core.config import from_env_and_args
+
+    monkeypatch.delenv("HIKARI_STT", raising=False)
+    monkeypatch.setenv("HIKARI_STT_MODEL", "mlx-community/whisper-large-v3-turbo")
+    cfg = from_env_and_args([])
+    assert cfg.stt == "whisper" and cfg.stt_model == "mlx-community/whisper-large-v3-turbo"
+    monkeypatch.delenv("HIKARI_STT_MODEL")
+    assert from_env_and_args([]).stt == "hima"  # nothing set: Hima-ASR
+    assert from_env_and_args(["--stt-model", "Prahaladha/hima-asr-mlx-8bit"]).stt == "hima"
+    assert from_env_and_args(["--stt", "hima", "--stt-model", "x/whisper-y"]).stt == "hima"  # explicit wins
+
+
+def test_stt_flag_selects_engine_and_falls_back(monkeypatch):
+    """--stt hima falls back to Whisper when Hima can't be imported; with neither, voice turns report an error."""
+    import builtins
+
+    from hikari_core.config import from_env_and_args
+    from hikari_core.engines import build_stt
+
+    real_import = builtins.__import__
+    blocked: set[str] = set()
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if any(b in name for b in blocked) or any(f"{name}.{f}" in blocked for f in fromlist or ()):
+            raise ImportError(f"blocked {name}")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    cfg = from_env_and_args(["--stt", "hima"])
+    blocked |= {"stt_hima", "stt_whisper"}
+    assert build_stt(cfg) is None
+    assert from_env_and_args(["--stt", "whisper"]).stt == "whisper"
+    assert cfg.stt_model is None
+
+
+@pytest.mark.parametrize("persona",["", "# Reze\n\n## Identity\nAn adult café worker."])
 def test_prompt_lists_every_protocol_cue(persona):
     from hikari_core.prompt import system_prompt
     from hikari_core.text.tags import EMOTIONS, GESTURES

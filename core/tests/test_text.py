@@ -56,6 +56,18 @@ class TestSentences:
         parts = split_stream("Aaj hum kuch special banate hain, maybe paratha, ya chicken. Theek hai?", eager=True)
         assert parts == ["Aaj hum kuch special banate hain,", "maybe paratha, ya chicken.", "Theek hai?"]
 
+    def test_eager_first_chunk_cuts_long_unpunctuated_opening_at_a_word(self):
+        text = "So I was thinking we could go for a long walk by the river and then get dinner. Okay?"
+        parts = split_stream(text, eager=True)
+        assert parts[0] == "So I was thinking we could go for a long walk"
+        assert len(parts[0]) <= 48 and parts[1].startswith("by the river")
+        assert parts[-1] == "Okay?"
+
+    def test_eager_short_reaction_is_its_own_chunk(self):
+        assert split_stream("Oh, nice! Let's go then.", eager=True) == ["Oh, nice!", "Let's go then."]
+        first = split_stream("Hmm, let me think about that one, okay.", eager=True)[0]
+        assert first == "Hmm, let me think about that one,"
+
     def test_eager_never_cuts_inside_numbers(self):
         assert split_stream("That will be 10,000 rupees only. Ok.", eager=True) == [
             "That will be 10,000 rupees only.", "Ok."]
@@ -95,6 +107,26 @@ class TestTags:
 
 
 class TestLanguage:
+    def test_hima_tags(self):
+        from hikari_core.text.language import hima_language
+
+        assert hima_language("hindi", "नमस्ते हिकारी आज मौसम कैसा है") == "hi"
+        assert hima_language("hindi", "यार कल मेरी meeting है मुझे reminder चाहिए") == "hinglish"
+        assert hima_language("english", "hi how are you") == "en"
+        assert hima_language(None, "hello there friend") == "en"
+        assert hima_language("tamil", "") == "unknown"
+
+    def test_hima_tags_across_long_utterance_windows(self):
+        """Over 30 s, each window has its own tag: an English window followed by a Hindi one is not English."""
+        from hikari_core.text.language import hima_language
+
+        mixed = "so tell me about the trip कल हम दिल्ली गए थे"
+        assert hima_language(["english", "hindi"], mixed) == "hinglish"
+        assert hima_language(["hindi", "hindi"], "नमस्ते आज मौसम अच्छा है") == "hi"
+        assert hima_language(["english", "english"], "first part second part") == "en"
+        assert hima_language(["english", None], "hello there friend") == "en"
+        assert hima_language([], "") == "unknown"
+
     def test_scripts(self):
         assert guess_language("नमस्ते, कैसे हो?") == "hi"
         assert guess_language("Hello, how are you?") == "en"

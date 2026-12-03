@@ -47,6 +47,55 @@ def read_wav(blob: bytes) -> tuple[np.ndarray, int]:
     return x, rate
 
 
+def split_windows(samples: np.ndarray, rate: int, max_s: float = 30.0, search_s: float = 3.0) -> list[np.ndarray]:
+    """Split audio into pieces of at most `max_s` for STT models with a fixed window (Whisper, Hima-ASR: 30 s).
+
+    Each cut goes at the quietest 20 ms frame in the last `search_s` of the window, so it rarely splits a word.
+    """
+    max_n, out, start = int(max_s * rate), [], 0
+    frame = max(1, int(0.02 * rate))
+    while len(samples) - start > max_n:
+        lo, hi = start + max_n - int(search_s * rate), start + max_n
+        seg = samples[lo:hi]
+        n = len(seg) // frame
+        energy = (seg[: n * frame].reshape(n, frame) ** 2).mean(axis=1)
+        cut = lo + int(np.argmin(energy)) * frame + frame // 2
+        out.append(samples[start:cut])
+        start = cut
+    out.append(samples[start:])
+    return [s for s in out if len(s)]
+
+
+def leading_silence_ms(samples: np.ndarray, rate: int, threshold: float = 0.01) -> float:
+    """Time until the signal first reaches `threshold` (absolute amplitude)."""
+    loud = np.flatnonzero(np.abs(samples) >= threshold)
+    return (loud[0] if len(loud) else len(samples)) / rate * 1000
+
+
+def trim_silence(samples: np.ndarray, rate: int, phonemes: list[dict], keep_lead_ms: float = 30,
+                 keep_tail_ms: float = 120, threshold: float = 0.01) -> tuple[np.ndarray, list[dict]]:
+    """Cut long leading/trailing silence from a TTS chunk and shift its phoneme timings to match.
+
+    Kokoro pads each chunk with ~0.3 s of silence at the start; trimming it makes the first sound reach the user
+    sooner and sentences join without dead air. Phonemes are clamped to the trimmed audio.
+    """
+    loud = np.flatnonzero(np.abs(samples) >= threshold)
+    if len(loud) == 0:
+        return samples, phonemes
+    start = max(0, int(loud[0] - keep_lead_ms * rate / 1000))
+    end = min(len(samples), int(loud[-1] + keep_tail_ms * rate / 1000) + 1)
+    if start == 0 and end == len(samples):
+        return samples, phonemes
+    shift = start / rate * 1000
+    dur = (end - start) / rate * 1000
+    out: list[dict] = []
+    for p in phonemes:
+        s, e = max(0.0, p["start"] - shift), min(dur, p["end"] - shift)
+        if e > s:
+            out.append({**p, "start": round(s, 1), "end": round(e, 1)})
+    return samples[start:end], out
+
+
 def loudness_phonemes(samples: np.ndarray, rate: int, win_ms: int = 40) -> list[dict]:
     """Pseudo-phonemes from loudness, for engines without timings (same idea as the dev fake core).
 

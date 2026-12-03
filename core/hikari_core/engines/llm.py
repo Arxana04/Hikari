@@ -20,11 +20,13 @@ class LLMError(RuntimeError):
 
 
 class OllamaLLM:
-    def __init__(self, base_url: str, model: str, temperature: float, max_tokens: int) -> None:
+    def __init__(self, base_url: str, model: str, temperature: float, max_tokens: int, num_ctx: int = 8192) -> None:
         self.name = "ollama"
         self.base_url = base_url.rstrip("/")
         self.model = model
-        self.options = {"temperature": temperature, "num_predict": max_tokens}
+        # Ollama's default context for some models is 64k+, which costs memory on an 8–16 GB Mac for nothing. The
+        # hub trims history to fit num_ctx (prompt.fit_history), so Ollama never has to truncate the prompt silently.
+        self.options = {"temperature": temperature, "num_predict": max_tokens, "num_ctx": num_ctx}
 
     async def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
         body = {"model": self.model, "messages": messages, "stream": True, "think": False, "options": self.options,
@@ -45,6 +47,11 @@ class OllamaLLM:
                         if delta:
                             yield delta
                         if msg.get("done"):
+                            ns = 1e6
+                            log.debug("ollama: load %.0f ms, prompt %d tok in %.0f ms, %d tok at %.1f tok/s",
+                                      msg.get("load_duration", 0) / ns, msg.get("prompt_eval_count", 0),
+                                      msg.get("prompt_eval_duration", 0) / ns, msg.get("eval_count", 0),
+                                      msg.get("eval_count", 0) / max(msg.get("eval_duration", 1) / 1e9, 1e-9))
                             return
         except httpx.ConnectError as e:
             raise LLMError(f"can't reach Ollama at {self.base_url} — is it running? ({e})") from e
@@ -57,6 +64,20 @@ class OllamaLLM:
                                   json={"model": self.model, "prompt": "", "keep_alive": "30m"})
         except httpx.HTTPError as e:
             log.warning("ollama warmup failed: %s", e)
+
+    async def prime(self, system: str) -> None:
+        """Process the system prompt once (1 output token) so Ollama's prompt cache holds it before the first turn.
+
+        Without this, the first reply after start-up or a character switch pays for the whole prompt (~1–3 s).
+        """
+        body = {"model": self.model, "stream": False, "think": False, "keep_alive": "30m",
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": "hi"}],
+                "options": {**self.options, "num_predict": 1}}
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                await client.post(f"{self.base_url}/api/chat", json=body)
+        except httpx.HTTPError as e:
+            log.debug("ollama prime failed: %s", e)
 
 
 class OpenAICompatLLM:
@@ -103,7 +124,7 @@ def make_llm(cfg) -> OllamaLLM | OpenAICompatLLM:
     if not s["base_url"] or not s["model"]:
         raise SystemExit(f"LLM provider {cfg.llm_provider!r} needs --llm-base-url and --llm-model")
     if s["api"] == "ollama":
-        return OllamaLLM(s["base_url"], s["model"], cfg.llm_temperature, cfg.llm_max_tokens)
+        return OllamaLLM(s["base_url"], s["model"], cfg.llm_temperature, cfg.llm_max_tokens, cfg.llm_num_ctx)
     if cfg.llm_provider != "openai-compatible" and not s["key"] and "127.0.0.1" not in s["base_url"] \
             and "localhost" not in s["base_url"]:
         log.warning("no API key for %s (set HIKARI_KEY_%s)", cfg.llm_provider, cfg.llm_provider.upper())

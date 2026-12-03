@@ -54,6 +54,47 @@ class TestKokoroTiming:
             phoneme_timings("ab", [1, 2, 3])
 
 
+def test_split_windows_keeps_all_audio_and_cuts_in_quiet_spots():
+    from hikari_core.audio import split_windows
+
+    rate = 1000  # small rate keeps the test fast; the maths is rate-independent
+    x = np.full(70 * rate, 0.5, dtype=np.float32)  # 70 s of "speech"…
+    x[28 * rate : 28 * rate + 200] = 0.0  # …with pauses at 28 s and 56.5 s
+    x[int(56.5 * rate) : int(56.5 * rate) + 200] = 0.0
+    parts = split_windows(x, rate, max_s=30, search_s=3)
+    assert sum(len(p) for p in parts) == len(x)  # nothing dropped
+    assert all(len(p) <= 30 * rate for p in parts)
+    assert len(parts) == 3
+    assert 28 * rate <= len(parts[0]) <= 28 * rate + 200  # cut inside the first pause, not at 30 s
+    short = split_windows(x[: 10 * rate], rate)
+    assert len(short) == 1 and len(short[0]) == 10 * rate  # under 30 s: untouched
+
+
+def test_trim_silence_shifts_phonemes():
+    from hikari_core.audio import leading_silence_ms, trim_silence
+
+    rate = 24000
+    x = np.zeros(rate, dtype=np.float32)  # 1 s: silence, 0.4–0.6 s tone, silence
+    x[int(0.4 * rate):int(0.6 * rate)] = 0.5
+    ph = [{"p": "sil", "start": 0.0, "end": 400.0}, {"p": "a", "start": 400.0, "end": 600.0, "stress": 1.0},
+          {"p": "sil", "start": 600.0, "end": 1000.0}]
+    y, out = trim_silence(x, rate, ph)
+    assert leading_silence_ms(y, rate) == pytest.approx(30, abs=1)
+    assert len(y) / rate * 1000 == pytest.approx(30 + 200 + 120, abs=1)
+    assert out[0] == {"p": "sil", "start": 0.0, "end": 30.0}
+    assert out[1] == {"p": "a", "start": 30.0, "end": 230.0, "stress": 1.0}
+    assert out[-1]["end"] <= 350.0
+
+
+def test_trim_silence_leaves_silent_or_tight_audio_alone():
+    from hikari_core.audio import trim_silence
+
+    z = np.zeros(2400, dtype=np.float32)
+    assert trim_silence(z, 24000, [])[0] is z
+    tone = np.full(2400, 0.5, dtype=np.float32)
+    assert trim_silence(tone, 24000, [{"p": "a", "start": 0.0, "end": 100.0}])[0] is tone
+
+
 def test_heard_text_trims_to_what_played():
     spoken = [Spoken(0, "Hello there!", 1000), Spoken(1, "one two three four", 2000)]
     assert heard_text(spoken, 1, 1000) == "Hello there! one two…"

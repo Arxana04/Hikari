@@ -7,6 +7,42 @@ from __future__ import annotations
 
 from .text.tags import EMOTIONS, GESTURES
 
+PER_MESSAGE_TOKENS = 8  # chat-template overhead per message, generously
+RESERVE_TOKENS = 64  # the per-turn language hint and the assistant header
+
+
+def estimate_tokens(text: str) -> int:
+    """A deliberately high token estimate (no tokenizer needed): ~3.5 Latin chars per token, while Devanagari and
+    other scripts often take a token per one or two characters."""
+    ascii_chars = sum(1 for c in text if ord(c) < 128)
+    return int(ascii_chars / 3.5 + (len(text) - ascii_chars) / 1.2) + 1
+
+
+def fit_history(system: str, history: list[dict[str, str]], user: str, budget: int) -> list[dict[str, str]]:
+    """Drop the oldest exchanges until system + history + the new user message fit in `budget` tokens.
+
+    The system prompt and the current message are always kept; what goes is the oldest context, in whole
+    user/assistant pairs. (Ollama would otherwise truncate the middle of an oversized prompt without telling us.)
+    """
+    fixed = estimate_tokens(system) + estimate_tokens(user) + 2 * PER_MESSAGE_TOKENS + RESERVE_TOKENS
+    costs = [estimate_tokens(m["content"]) + PER_MESSAGE_TOKENS for m in history]
+    start = 0
+    while start < len(history) and fixed + sum(costs[start:]) > budget:
+        start += _unit_length(history, start)
+    return history[start:]
+
+
+def _unit_length(history: list[dict[str, str]], i: int) -> int:
+    """How many messages the oldest unit at `i` spans: 2 for a verified user→assistant pair, otherwise 1.
+
+    A failed or interrupted turn can leave a user message with no reply (`[user_failed, user, assistant]`).
+    Dropping two messages just because the first is a user would split the next pair and leave a reply without its
+    question, so a pair counts only when the next message really is the assistant's answer.
+    """
+    if (history[i]["role"] == "user" and i + 1 < len(history) and history[i + 1]["role"] == "assistant"):
+        return 2
+    return 1
+
 DEFAULT_PERSONA = """# Hikari
 
 ## Identity
@@ -30,6 +66,8 @@ def system_prompt(persona: str, display_name: str = "Hikari", default_language: 
 
 How to reply:
 - This is a spoken conversation. Keep replies short: one to three sentences, unless the user asks for more.
+- Open with a short natural reaction of two to five words, in the same language as the rest of the reply, that ends
+  in a comma or full stop ("Oh, nice!" · "अरे वाह!" · "Arre haan,"), then say the rest.
 - Plain spoken words only: no markdown, lists, emoji, URLs or *stage directions*.
 - Reply in the language the user just used (English, Hindi or Hinglish). Write Hindi in Devanagari and
   Hinglish in Latin letters. {lang}
