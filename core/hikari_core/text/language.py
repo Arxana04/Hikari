@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 _DEVANAGARI = re.compile(r"[ऀ-ॿ]")
 _LATIN = re.compile(r"[A-Za-z]")
@@ -39,6 +40,16 @@ def hima_language(tag_language: str | None | list[str | None], text: str) -> str
     if tags and all(t == "english" for t in tags) and not _DEVANAGARI.search(text):
         return "en"
     return guess_language(text) if text else "unknown"
+
+
+def strip_foreign_words(text: str) -> str:
+    """Drop words containing letters from a non-Latin script (for an English-tagged transcript). Accented Latin
+    letters are Latin: "café", "naïve" and "Beyoncé" stay."""
+    return " ".join(w for w in text.split() if not any(_non_latin_letter(c) for c in w))
+
+
+def _non_latin_letter(c: str) -> bool:
+    return c.isalpha() and not unicodedata.name(c, "").startswith("LATIN")
 
 
 def has_devanagari(text: str) -> bool:

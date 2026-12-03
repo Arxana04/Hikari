@@ -13,6 +13,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -21,17 +22,20 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 from starlette.websockets import WebSocketState
 
-from .audio import decode_pcm
+from .audio import STT_RATE, decode_pcm, resample
 from .config import Config
 from .engines import Engines, build
 from .pipeline import Turn, TurnResult, heard_text
 from .prompt import system_prompt
 from .protocol import PAYLOADS, PROTOCOL_VERSION
+from .turns import TurnDetector, build_detector_factory
 
 log = logging.getLogger("hikari.core")
 
 MAX_UTTERANCE_S = 60  # push-to-talk audio kept per utterance
 MIN_UTTERANCE_S = 0.1
+OPEN_MIC_GAP_S = 0.5  # the app streams open-mic audio every 20 ms; a longer gap means it stopped (mute, mode switch)
+PLAYBACK_LEAD_S = 0.03  # the app's scheduling lead for the first chunk of a run (apps/desktop/src/audio/playback.ts)
 
 
 def envelope(type_: str, payload: dict, turn_id: str | None = None, reply_to: str | None = None) -> dict:
@@ -53,7 +57,14 @@ class Client:
     role: str = "?"
     audio: list[np.ndarray] = field(default_factory=list)
     audio_rate: int = 16000
-    warned_open_mic: bool = False
+    detector: TurnDetector | None = None  # always-listening turn-taking, created on the first open-mic chunk
+    # The current open-mic utterance started while her audio was playing (likely her own voice coming back
+    # through the mic). It only becomes a turn if the app confirmed an interruption with barge_in.
+    utterance_during_playback: bool = False
+    last_open_mic_at: float = 0.0  # monotonic time of the last open-mic chunk (the app streams 50 per second)
+    listening_sent: bool = False  # we told the app "listening" for an utterance that hasn't ended yet
+    mic_lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # detector feed (in a thread) vs reset
+    carry_audio: np.ndarray | None = None  # a turn cut off too early (the user kept talking): joined to the next
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def send(self, env: dict) -> None:
@@ -87,6 +98,51 @@ class Hub:
         self.last_reply: tuple[str, Turn, dict | None] | None = None
         self.turn_lock = asyncio.Lock()
         self._prime_task: asyncio.Task | None = None
+        # Audio of the running turn when it came from an open-mic pause (joined to what follows if the user goes on).
+        self.turn_vad_audio: np.ndarray | None = None
+        self.turn_capped = False  # the running turn was cut by the 60 s cap (the user may still be talking)
+        # When her voice is audible in the app, mirrored from its playback queue (audio/playback.ts):
+        # - `sched_until` follows the app's scheduling cursor. A chunk that arrives before the cursor is appended
+        #   gaplessly; one that arrives after it starts a new run, scheduled 30 ms ahead (PLAYBACK_LEAD_S).
+        # - Each run is audible from its scheduled start to its end, both shifted by the output latency. Runs are kept
+        #   separately, because a new run can start while the previous run's tail is still in the output buffer.
+        self.sched_until = 0.0
+        self.audible: list[list[float]] = []  # [start, end] in monotonic s
+        self.output_latency_s = cfg.output_latency_ms / 1000
+        self.last_barge_in = 0.0
+        # Silero + Smart Turn are only needed for open mic: loaded in the background warmup or on the first open-mic
+        # chunk, never before the server accepts connections.
+        self.make_detector: Callable[[], TurnDetector] | None = None
+        self._detector_lock = asyncio.Lock()
+
+    def playing(self, at: float | None = None) -> bool:
+        """Was her voice audible at monotonic time `at` (default: now)? Runs that ended over 10 s ago are forgotten,
+        so a past moment (a speech onset, announced 250 ms after the fact) can still be checked."""
+        now = time.monotonic()
+        at = now if at is None else at
+        self.audible = [run for run in self.audible if run[1] > now - 10]
+        return any(start <= at < end for start, end in self.audible)
+
+    def _queue_playback(self, duration_s: float) -> None:
+        now = time.monotonic()
+        if now >= self.sched_until or not self.audible:  # the app's queue ran dry: a new run, with a fresh lead
+            start = now + PLAYBACK_LEAD_S
+            self.sched_until = start + duration_s
+            self.audible.append([start + self.output_latency_s, self.sched_until + self.output_latency_s])
+        else:  # appended gaplessly to the current run
+            self.sched_until += duration_s
+            self.audible[-1][1] = self.sched_until + self.output_latency_s
+
+    def _stop_playback(self) -> None:
+        """The app stops her audio at once (barge-in, a new turn); nothing more will be audible."""
+        self.sched_until = 0.0
+        self.audible = []
+
+    async def detector_factory(self) -> Callable[[], TurnDetector]:
+        async with self._detector_lock:
+            if self.make_detector is None:
+                self.make_detector = await asyncio.to_thread(build_detector_factory, self.cfg.engines)
+            return self.make_detector
 
     # ---------- sending ----------
 
@@ -96,6 +152,8 @@ class Hub:
 
     async def broadcast(self, type_: str, payload: dict, requester: Client | None, turn_id: str | None) -> None:
         self._check(type_, payload)
+        if type_ == "tts.chunk":  # the app plays chunks back to back
+            self._queue_playback(payload.get("durationMs", 0) / 1000)
         env = envelope(type_, payload, turn_id=turn_id)
         targets = [c for c in self.clients.values() if c.role == "ui" or c is requester]
         await asyncio.gather(*(c.send(env) for c in targets))
@@ -128,7 +186,7 @@ class Hub:
                 await self.on_hello(client, p)
             case "character.select":
                 # A reply still being generated belongs to the old persona: don't let it play on the new avatar.
-                await self.cancel_turn(None, None, why="character switch")
+                await self.cancel_turn(None, None, why="character switch", stop_audio=True)
                 self.character = Character(p.id, p.displayName, p.persona,
                                            p.defaultLanguage.root if p.defaultLanguage else None)
                 log.info("character: %s (%s), persona %d chars", p.displayName, p.id, len(p.persona))
@@ -142,6 +200,8 @@ class Hub:
             case "text.in":
                 await self.start_turn(client, "text", text=p.text)
             case "barge_in":
+                self.last_barge_in = time.monotonic()
+                self._stop_playback()
                 if self.turn_task and not self.turn_task.done():
                     await self.cancel_turn(p.playedUntilSeq, p.playedMsInSeq, why="barge_in")
                 else:
@@ -173,19 +233,112 @@ class Hub:
 
     async def on_audio(self, client: Client, p) -> None:
         if not p.pushToTalk:
-            if not client.warned_open_mic:
-                client.warned_open_mic = True
-                log.warning("always-listening audio ignored: VAD turn-taking arrives in M1 (use push-to-talk)")
+            await self.on_open_mic(client, decode_pcm(p.data, p.encoding), p.sampleRate)
             return
+        carry = None
+        if client.detector is not None and client.detector.in_speech:
+            carry = await self.stop_open_mic(client, "switched to push-to-talk")
         if not client.audio and self.turn_task and not self.turn_task.done():
             # Pressing push-to-talk while she's thinking or talking interrupts her.
             await self.cancel_turn(None, None, why="push_to_talk")
         samples = decode_pcm(p.data, p.encoding)
         client.audio_rate = p.sampleRate
+        if carry is not None and not client.audio:
+            # An open-mic sentence was waiting for its continuation: it leads this push-to-talk utterance instead.
+            client.audio.append(resample(carry, STT_RATE, p.sampleRate))
         client.audio.append(samples)
         total = sum(len(a) for a in client.audio)
         while total > MAX_UTTERANCE_S * client.audio_rate and len(client.audio) > 1:
             total -= len(client.audio.pop(0))
+
+    async def on_open_mic(self, client: Client, samples: np.ndarray, rate: int) -> None:
+        """Always-listening: the core decides where turns start and end (VAD + Smart Turn)."""
+        if client.detector is None:
+            client.detector = (await self.detector_factory())()
+        client.last_open_mic_at = time.monotonic()
+        if rate != STT_RATE:
+            samples = resample(samples, rate, STT_RATE)
+        # Smart Turn takes ~50 ms on CPU: keep it off the event loop so replies keep streaming meanwhile.
+        async with client.mic_lock:
+            events = await asyncio.to_thread(client.detector.feed, samples)
+        for ev in events:
+            if ev.kind == "speech_start":
+                # Judged at the moment the sound began, not when it qualified as speech 250 ms later: a short reply
+                # started just before her voice became audible is the user's, even if she was audible by then.
+                client.utterance_during_playback = self.playing(at=time.monotonic() - ev.onset_ago_ms / 1000)
+                if client.utterance_during_playback:
+                    continue  # maybe her own voice; the app's barge_in (if any) decides
+                capped = self.turn_capped and self.turn_requester is client
+                if self.turn_task and not self.turn_task.done() and not capped:
+                    # She was still thinking (no audio yet) and the user went on talking: their turn wasn't over.
+                    # Drop the early reply without remembering it, and keep what they said so far for the next turn.
+                    if self.turn_requester is client and self.turn_vad_audio is not None:
+                        client.carry_audio = self.turn_vad_audio
+                    await self.cancel_turn(None, None, why="user kept talking", remember=False, stop_audio=True)
+                # A turn cut by the 60 s cap is left running: the user simply kept talking. It completes, or the next
+                # segment's turn replaces it the normal way (remembered), so the first minute is never lost.
+                await self.broadcast("state", {"state": "listening"}, client, None)
+                client.listening_sent = True
+            elif ev.kind == "turn_end":
+                started_during_playback = client.utterance_during_playback
+                client.utterance_during_playback = False
+                client.listening_sent = False
+                if started_during_playback and self.last_barge_in < time.monotonic() - len(ev.audio) / STT_RATE:
+                    log.info("ignored %.1f s of speech heard while she was talking (no barge_in: likely echo)",
+                             len(ev.audio) / STT_RATE)
+                    continue
+                audio = ev.audio
+                if client.carry_audio is not None:
+                    # capped like any utterance, so repeated joins can't grow without bound
+                    audio = np.concatenate([client.carry_audio, audio])[-MAX_UTTERANCE_S * STT_RATE:]
+                    client.carry_audio = None
+                log.info("utterance (vad, %s): %.2f s", ev.reason, len(audio) / STT_RATE)
+                await self.start_turn(client, "vad", samples=audio, rate=STT_RATE, eos_ago_s=ev.silence_ms / 1000)
+                # Joinable if the user turns out not to be done: only a pause ended this turn. A turn cut by the
+                # length cap is not joined (the user simply kept talking for over a minute).
+                self.turn_vad_audio = audio if ev.reason != "max_length" else None
+                self.turn_capped = ev.reason == "max_length"
+
+    async def stop_open_mic(self, client: Client, why: str) -> np.ndarray | None:
+        """Open-mic streaming stopped mid-utterance (mute, switch to push-to-talk, mic closed): drop the partial
+        utterance so it can't be transcribed later, and leave "listening". The app sends no message for this, so the
+        core notices a gap in the stream (open_mic_watchdog) or push-to-talk audio arriving.
+
+        A finished sentence waiting to be joined with its continuation (`carry_audio`) is not dropped with it: its
+        reply was cancelled unremembered, so it is the only copy. It is returned for the caller to restore."""
+        if client.detector is None:
+            return None
+        async with client.mic_lock:
+            had_speech = client.detector.in_speech
+            client.detector.clear()  # including sub-threshold frames and the partial frame from before the gap
+        carry, client.carry_audio = client.carry_audio, None
+        client.utterance_during_playback = False
+        if had_speech:
+            log.info("open-mic utterance dropped (%s)", why)
+        if client.listening_sent:
+            client.listening_sent = False
+            if carry is None and not (self.turn_task and not self.turn_task.done()):
+                await self.broadcast("state", {"state": "idle"}, client, None)
+        return carry
+
+    async def open_mic_watchdog(self) -> None:
+        while True:
+            await asyncio.sleep(OPEN_MIC_GAP_S / 2)
+            now = time.monotonic()
+            for client in list(self.clients.values()):
+                # Any leftover state counts, not only confirmed speech: a frame or two from before a mute must not
+                # combine with sound that comes after it.
+                if (client.detector is not None and now - client.last_open_mic_at > OPEN_MIC_GAP_S
+                        and (not client.detector.idle or client.carry_audio is not None)):
+                    await self.close_open_mic(client, "open-mic stream stopped")
+
+    async def close_open_mic(self, client: Client, why: str) -> None:
+        """The open-mic stream ended (gap, disconnect): clear the detector, and answer a held sentence whose
+        continuation never came, since its reply was cancelled unremembered."""
+        carry = await self.stop_open_mic(client, why)
+        if carry is not None:
+            log.info("continuation abandoned (%s); answering the earlier %.1f s sentence", why, len(carry) / STT_RATE)
+            await self.start_turn(client, "vad", samples=carry, rate=STT_RATE)
 
     async def end_utterance(self, client: Client) -> None:
         chunks, client.audio = client.audio, []
@@ -200,10 +353,16 @@ class Hub:
     # ---------- turns ----------
 
     async def start_turn(self, requester: Client, reason: str, *, text: str | None = None,
-                         samples: np.ndarray | None = None, rate: int = 16000) -> None:
+                         samples: np.ndarray | None = None, rate: int = 16000, eos_ago_s: float = 0.0) -> None:
+        """eos_ago_s: how long ago the user actually stopped speaking (VAD hangover), so latency marks count it."""
         async with self.turn_lock:
             await self.cancel_turn(None, None, why="new turn")
+            # The app resets its playback queue on turn.start, even when the previous reply had finished generating
+            # (so there was nothing to cancel) and its audio was still queued: mirror that here.
+            self._stop_playback()
             self.last_reply = None
+            self.turn_vad_audio = None  # set again by on_open_mic for a joinable open-mic turn
+            self.turn_capped = False
             self.turn_no += 1
             turn_id = f"t{self.turn_no}-{uuid.uuid4().hex[:6]}"
             char = self.character
@@ -216,6 +375,7 @@ class Hub:
             turn = Turn(self.engines, emit, turn_id, messages,
                         context_budget=self.cfg.llm_num_ctx - self.cfg.llm_max_tokens,
                         llm_ready=self._prime_task)
+            turn.t0 -= eos_ago_s
             coro = turn.run_text(text) if text is not None else turn.run_audio(samples, rate, reason)
             self.turn, self.turn_requester, self.turn_char_id = turn, requester, char.id
             self.turn_task = asyncio.create_task(coro)
@@ -273,17 +433,24 @@ class Hub:
             del h[idx]
         log.info("[%s] interrupted during playback; history trimmed to what was heard", turn.turn_id)
 
-    async def cancel_turn(self, played_until_seq: int | None, played_ms: float | None, why: str) -> None:
+    async def cancel_turn(self, played_until_seq: int | None, played_ms: float | None, why: str,
+                          remember: bool = True, stop_audio: bool = False) -> None:
+        """remember=False: the user's words go into the next turn instead (they kept talking).
+        stop_audio=True: tell the app to stop audio it has already queued. The app stops on its own for a UI
+        barge-in, and its queue is reset by the next `turn.start`, but nothing else would stop it before then."""
         task, turn, requester = self.turn_task, self.turn, self.turn_requester
         if not task or task.done() or not turn:
             return
         log.info("[%s] interrupted (%s)", turn.turn_id, why)
+        self._stop_playback()
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
-        if turn.result.user is not None:
+        if remember and turn.result.user is not None:
             self._remember(self.turn_char_id, turn.result.user,
                            heard_text(turn.result.spoken, played_until_seq, played_ms))
+        if stop_audio and turn.result.spoken:  # chunks were sent, so the app may be playing or about to
+            await self.broadcast("barge_in", {"source": "core"}, requester, turn.turn_id)
         await self.broadcast("tts.end", {"reason": "barge_in"}, requester, turn.turn_id)
 
     # ---------- lifecycle ----------
@@ -304,6 +471,10 @@ class Hub:
         self.prime_llm()
         if self._prime_task:
             await self._prime_task
+        try:  # open-mic turn models last: push-to-talk doesn't need them
+            await self.detector_factory()
+        except Exception as e:  # noqa: BLE001 — loaded again on the first open-mic chunk
+            log.warning("turn-taking models not loaded yet: %s", e)
         log.info("models ready in %.1f s", time.monotonic() - t0)
 
 
@@ -315,8 +486,9 @@ def create_app(cfg: Config, engines: Engines | None = None, warmup: bool = True)
     async def lifespan(app: FastAPI):
         log.info("engines: %s", engines.describe())
         task = asyncio.create_task(hub.warmup()) if warmup else None
+        watchdog = asyncio.create_task(hub.open_mic_watchdog())
         yield
-        for t in (task, hub._prime_task):
+        for t in (task, hub._prime_task, watchdog):
             if t:
                 t.cancel()
         await hub.cancel_turn(None, None, why="shutdown")
@@ -341,5 +513,10 @@ def create_app(cfg: Config, engines: Engines | None = None, warmup: bool = True)
         finally:
             hub.clients.pop(ws, None)
             log.info("%s disconnected", client.role)
+            if client.detector is not None:
+                # A sentence held for its continuation would otherwise vanish with the client (its reply was
+                # cancelled unremembered): answer it, so it at least reaches the history and any other app window.
+                with contextlib.suppress(Exception):
+                    await hub.close_open_mic(client, "disconnected")
 
     return app

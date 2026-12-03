@@ -103,9 +103,25 @@ Every frame the core sends in the tests is validated against `protocol.schema.js
   then `tts.chunk` (`state speaking` before the first chunk) → `tts.end {complete}` → `state idle`. An interrupted
   turn ends with `tts.end {barge_in}` before the next turn starts. A failure sends `error {recoverable: true}` and
   then `tts.end {error}`.
-- `latency.mark`: `eos`, `stt_final`, `llm_first_token`, `tts_first_chunk` (ms since end of speech).
+- `latency.mark`: `eos`, `stt_final`, `llm_first_token`, `tts_first_chunk`, in ms since the end of speech. For
+  always-listening turns, that includes the silence the core waited for.
+- **Always-listening** (`audio.in.chunk {pushToTalk: false}`, the app's open-mic mode) is in `hikari_core/turns.py`:
+  - **Detection:** Silero VAD finds speech and sends `state listening`. After 200 ms of silence, Smart Turn v3.2
+    scores the last ≤ 8 s of audio. Above 0.5 the turn ends (`turn.start {reason: "vad"}`); otherwise the turn ends
+    after 1.5 s of silence. Blips under 250 ms are dropped. Without the models (mock engines, missing extra), a
+    loudness VAD with a 700 ms silence endpoint stands in.
+  - **Her own voice:** speech that starts while her voice is audible becomes a turn only if the app also sent
+    `barge_in`. Otherwise it's treated as echo of her voice and ignored. When she's audible is estimated from
+    `tts.chunk` durations, plus the app's 30 ms scheduling lead and the output latency (`--output-latency-ms` /
+    `HIKARI_OUTPUT_LATENCY_MS`, default 160 ms for Bluetooth; set your own for speakers).
+  - **Pauses mid-sentence:** if the user goes on talking while she's still thinking, the early reply is dropped
+    without being remembered, and its audio is joined to the rest of the sentence. Only a turn that ended on a pause
+    is joined. A text turn, or a turn cut off by the 60 s cap, never is, and joined audio is capped at 60 s.
+  - **Not tested with a real voice yet.** With Smart Turn's own preprocessing (8 s window, silence padded at the
+    start), the `say` test clips score 0.91–0.99 when complete and mostly 0.01–0.41 when cut mid-sentence. The
+    complete Hinglish clip scored 0.11, though, so it would wait for the 1.5 s forced end. It needs testing with a
+    person in the app.
 - **Not implemented yet:**
-  - always-listening audio (`pushToTalk: false`) is ignored until Silero VAD lands (M1);
   - `memory.query` returns an empty result, and `memory.upsert` / `memory.delete` return
     `error memory.*_failed` (M5);
   - Voice Lab returns `error voice_lab.not_implemented` (M6);

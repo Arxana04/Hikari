@@ -116,6 +116,15 @@ class TestLanguage:
         assert hima_language(None, "hello there friend") == "en"
         assert hima_language("tamil", "") == "unknown"
 
+    def test_strip_foreign_words(self):
+        from hikari_core.text.language import strip_foreign_words
+
+        assert strip_foreign_words("hi சொல்லi can you remind me at 10") == "hi can you remind me at 10"
+        assert strip_foreign_words("it's fine") == "it's fine"
+        # accented Latin letters are Latin: names and loanwords stay
+        assert strip_foreign_words("a café with Beyoncé is naïve") == "a café with Beyoncé is naïve"
+        assert strip_foreign_words("hello привет नमस्ते world") == "hello world"
+
     def test_hima_tags_across_long_utterance_windows(self):
         """Over 30 s, each window has its own tag: an English window followed by a Hindi one is not English."""
         from hikari_core.text.language import hima_language
